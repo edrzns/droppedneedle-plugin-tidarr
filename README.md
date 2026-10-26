@@ -1,10 +1,11 @@
 # Tidarr plugin for DroppedNeedle
 
+> [!WARNING]
+> **This plugin was generated entirely by AI** (the code and this README), and was then tried out on a single home setup. Review the code before you enable it, and use it at your own risk.
+
 Use [Tidarr](https://github.com/cstaelen/tidarr) as an **indexer** and **download client** in [DroppedNeedle](https://github.com/DroppedNeedle/DroppedNeedle). DroppedNeedle searches Tidal through Tidarr, Tidarr downloads the album, and DroppedNeedle imports it against the MusicBrainz tracklist with its usual naming and quality checks.
 
-This replaces the "Tidarr as Newznab indexer + SABnzbd client" setup, and is more accurate:
-
-- **One result per album**, at the quality you choose. Tidarr's Newznab feed lists every album four times, claiming hi-res even when it isn't available.
+- **One result per album**, at the quality you choose.
 - **Real availability.** If Tidal only has a lossy stream, the result says AAC instead of FLAC.
 - **Real progress:** tracks done out of total, while Tidarr is downloading.
 - **Safe with duplicates.** A second request for an album already downloading (or downloaded but not yet imported) reuses that job. Re-adding it would make Tidarr kill the download and delete its files.
@@ -48,7 +49,6 @@ DroppedNeedle needs read and write access to that folder, because it removes eac
 | Tidal country code | Tidarr's account | Only needed to override the country Tidal searches in |
 
 3. In the download-client settings, move **Tidarr** to where you want it in the **source order**.
-4. If you previously used Tidarr through Newznab and SABnzbd, disable those, so the two routes don't both send jobs to Tidarr.
 
 ## How it works
 
