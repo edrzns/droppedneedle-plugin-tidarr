@@ -1,0 +1,50 @@
+[plugin]
+name = "tidarr"
+version = "1.0.0"
+api_version = 1
+entrypoint = "plugin:TidarrPlugin"
+capabilities = ["indexer", "download_client"]
+display_name = "Tidarr"
+description = "Search Tidal through Tidarr and download whole albums with it (folder import)."
+author = "FredHaa"
+homepage = "https://github.com/FredHaa/droppedneedle-plugin-tidarr"
+
+[[capability]]
+id = "indexer"
+# Explicit, or the registry falls back to the bare download_client source
+# ("tidarr"), which the orchestrator doesn't match to "plugin:tidarr" and skips
+target_source = "plugin:tidarr"
+display_name = "Tidarr (Tidal)"
+
+[[capability]]
+id = "download_client"
+# Settings > source priority only lists clients that name a source; must equal
+# the plugin name so it matches the engine's "plugin:<name>" key
+source = "tidarr"
+display_name = "Tidarr"
+
+[[settings]]
+key = "url"
+label = "Tidarr URL"
+help = "Base URL of Tidarr as DroppedNeedle reaches it. Default: http://tidarr:8484"
+
+[[settings]]
+key = "api_key"
+label = "API key"
+help = "Tidarr API key (Settings > API key in Tidarr). Only needed when Tidarr has authentication enabled."
+secret = true
+
+[[settings]]
+key = "quality"
+label = "Quality"
+help = "max = FLAC up to 24-bit/192kHz, high = FLAC 16-bit/44.1kHz, normal = AAC 320, low = AAC 96. Default: high."
+
+[[settings]]
+key = "downloads_dir"
+label = "Downloads folder (DroppedNeedle path)"
+help = "Where Tidarr's /shared/nzb_downloads appears inside DroppedNeedle. Default: /data/downloads/complete/music"
+
+[[settings]]
+key = "country_code"
+label = "Tidal country code"
+help = "Optional. Leave empty to use the country of the Tidal account logged in to Tidarr."
