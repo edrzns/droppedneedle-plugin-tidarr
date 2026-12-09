@@ -14,26 +14,24 @@ and survives DroppedNeedle restarts.
 Tidarr deletes an item's folder when the item is removed, so removal only ever
 happens for active/failed jobs (``abort``) or after DroppedNeedle has already
 imported and cleaned up the workspace (``discard_client_artifacts``).
-
-No ``from __future__ import annotations``: the host's conformance checks compare
-real signatures against the protocols.
 """
 
 import asyncio
 import os
 import re
+import secrets
 from pathlib import Path
 
-from infrastructure.plugins.protocols import PluginContext, PluginScoringHelper
-from models.common import ServiceStatus
-from repositories.protocols.download_client import (
+from droppedneedle_plugin import (
+    DownloadFailure,
     DownloadMaterialization,
     DownloadTaskStatus,
     EnqueueRequest,
-    MountDiagnosis,
+    IndexerResult,
+    PluginSearchResult,
+    ServiceStatus,
     TaskHandle,
 )
-from repositories.protocols.indexer import IndexerResult, PluginSearchResult
 
 # Mirror of the importer's accepted audio suffixes (same set the SABnzbd client uses).
 _AUDIO_SUFFIXES = {".flac", ".mp3", ".m4a", ".m4b", ".mp4", ".ogg", ".oga", ".opus", ".wav"}
@@ -51,18 +49,16 @@ _TIDDL_QUALITY = {q[0]: setting for setting, q in _QUALITIES.items()}
 _LOSSLESS_TAGS = {"LOSSLESS", "HIRES_LOSSLESS", "HI_RES_LOSSLESS"}
 
 _ACTIVE = {"queue_download", "download", "queue_processing", "processing", "no_download"}
-_REMOTE_ROOT = "/shared/nzb_downloads"
 _SEARCH_LIMIT = 25
 _MIN_SCORE = 0.2
-_DIAGNOSIS_SAMPLE = 3
 _NZO_PREFIX = "tidarr_nzo_"
+_TASK_PREFIX = "tidarr_task_"
 
 
 class TidarrPlugin:
-    def __init__(self, context: PluginContext) -> None:
+    def __init__(self, context) -> None:
         self._ctx = context
         self._log = context.logger
-        self._scoring = PluginScoringHelper()
         self._country_cache: str | None = None
 
     # --- settings ---------------------------------------------------------------
@@ -87,7 +83,7 @@ class TidarrPlugin:
 
     @property
     def _source_key(self) -> str:
-        return f"plugin:{self._ctx.plugin_name}"
+        return f"plugin:{self._ctx.name}"
 
     # --- shared -----------------------------------------------------------------
 
@@ -183,7 +179,7 @@ class TidarrPlugin:
         tracks = int(album.get("numberOfTracks") or 0)
         release_year = str(album.get("releaseDate") or "")[:4]
 
-        score = self._scoring.album_match(artist_name, album_title, f"{artists} - {title}")
+        score = self._ctx.scoring.album_match(artist_name, album_title, f"{artists} - {title}")
         if not _artist_matches(artist_name, artists):
             score *= 0.6  # covers/tributes ("X performs <artist>: <album>")
         if track_count and tracks and tracks != track_count:
@@ -233,7 +229,7 @@ class TidarrPlugin:
 
         handle = TaskHandle(
             source=request.source,
-            job_name=request.job_name or "",
+            job_name=f"{_TASK_PREFIX}{request.task_id}",
             nzo_id=f"{_NZO_PREFIX}{album_id}",
             plugin_token=request.payload,
         )
@@ -268,11 +264,15 @@ class TidarrPlugin:
             f'<head><meta type="title">Tidarr Album {album_id}|{nzb_quality}</meta></head>\n'
             "</nzb>\n"
         )
+        multipart_body, boundary = _multipart_nzb(album_id, nzb)
         response = await self._ctx.http.post(
             f"{self._url}/api/sabnzbd/api",
             params={"mode": "addfile", "cat": "music"},
-            files={"name": (f"{album_id}.nzb", nzb.encode(), "application/x-nzb")},
-            headers=self._headers,
+            content=multipart_body,
+            headers={
+                **self._headers,
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
         )
         response.raise_for_status()
         body = response.json()
@@ -285,18 +285,20 @@ class TidarrPlugin:
         return handle
 
     async def get_status(self, handle: TaskHandle) -> DownloadTaskStatus:
+        task_id = self._task_id(handle)
         item = await self._find_item(self._album_id(handle))
         if item is None:
-            # Removed from Tidarr (by hand or by a restart losing it): fail over
-            # without an error message so the release isn't blocklisted.
-            return DownloadTaskStatus(task_id="", status="failed", matched_transfers=0)
+            # A missing queue entry is lost local integration state, not evidence
+            # that the release itself is bad. V2 treats status="failed" as a
+            # source failure, so ask the host to retry without blaming the release.
+            raise DownloadFailure("Tidarr queue item is missing", fault="local")
         state = item.get("status")
         if state == "download":
             progress = item.get("progress") or {}
             current = int(progress.get("current") or 0)
             total = int(progress.get("total") or 0)
             return DownloadTaskStatus(
-                task_id="",
+                task_id=task_id,
                 status="downloading",
                 files_total=total,
                 files_completed=current,
@@ -306,7 +308,10 @@ class TidarrPlugin:
             )
         if state in ("queue_processing", "processing"):
             return DownloadTaskStatus(
-                task_id="", status="processing", progress_percent=100.0, matched_transfers=1
+                task_id=task_id,
+                status="downloading",
+                progress_percent=100.0,
+                matched_transfers=1,
             )
         if state == "finished":
             album_id = self._album_id(handle)
@@ -314,24 +319,27 @@ class TidarrPlugin:
                 # tiddl "finishes" when it skips every track, e.g. Tidal served the
                 # Dolby Atmos stream and Tidarr's Atmos filter excludes it
                 return DownloadTaskStatus(
-                    task_id="",
+                    task_id=task_id,
                     status="failed",
                     error="Tidarr finished without any audio files (tracks skipped, "
                     "e.g. by the Dolby Atmos filter)",
                     matched_transfers=1,
                 )
             return DownloadTaskStatus(
-                task_id="", status="completed", progress_percent=100.0, matched_transfers=1
+                task_id=task_id,
+                status="completed",
+                progress_percent=100.0,
+                matched_transfers=1,
             )
         if state == "error":
             stage = item.get("errorStage") or "download"
             return DownloadTaskStatus(
-                task_id="",
+                task_id=task_id,
                 status="failed",
                 error=f"Tidarr {stage.replace('_', '-')} failed",
                 matched_transfers=1,
             )
-        return DownloadTaskStatus(task_id="", status="queued", matched_transfers=1)
+        return DownloadTaskStatus(task_id=task_id, status="queued", matched_transfers=1)
 
     async def abort(self, handle: TaskHandle) -> bool:
         album_id = self._album_id(handle)
@@ -351,22 +359,24 @@ class TidarrPlugin:
         item = await self._find_item(album_id)
         mount_healthy = await self.downloads_mount_healthy()
         if item is None:
-            return DownloadMaterialization(
-                state="missing", mount_root=str(self._mount), mount_healthy=mount_healthy
-            )
-        nzo_id = f"{_NZO_PREFIX}{album_id}"
+            return DownloadMaterialization(state="missing", mount_healthy=mount_healthy)
         if item.get("status") in _ACTIVE:
             return DownloadMaterialization(
-                state="active", nzo_id=nzo_id, mount_root=str(self._mount), mount_healthy=mount_healthy
+                state="active",
+                workspace_path=str(self._mount / album_id),
+                mount_healthy=mount_healthy,
             )
         workspace = self._mount / album_id
         exists = await asyncio.to_thread(workspace.is_dir)
+        files = (
+            await asyncio.to_thread(self._enumerate_audio, workspace)
+            if item.get("status") == "finished"
+            else []
+        )
         return DownloadMaterialization(
             state="failed" if item.get("status") == "error" else "completed",
-            nzo_id=nzo_id,
-            remote_storage=f"{_REMOTE_ROOT}/{album_id}",
-            mount_root=str(self._mount),
             workspace_path=str(workspace) if exists else "",
+            file_paths=[str(path) for path in files],
             mount_healthy=mount_healthy,
         )
 
@@ -380,57 +390,6 @@ class TidarrPlugin:
         # Tidarr also rm -rf's the item folder; by now DroppedNeedle has imported
         # and removed the workspace, so only the queue record is left to drop.
         return await self._delete(album_id)
-
-    async def list_completed_files(self, handle: TaskHandle) -> list[Path]:
-        album_id = self._album_id(handle)
-        item = await self._find_item(album_id)
-        if item is None or item.get("status") in _ACTIVE:
-            return []
-        return await asyncio.to_thread(self._enumerate_audio, self._mount / album_id)
-
-    async def get_file_path(
-        self,
-        handle: TaskHandle,
-        remote_filename: str,
-        size: int | None = None,
-    ) -> Path | None:
-        files = await self.list_completed_files(handle)
-        basename = remote_filename.replace("\\", "/").rsplit("/", 1)[-1]
-        for path in files:
-            if path.name == basename:
-                return path
-        if size is not None:
-            for path in files:
-                try:
-                    if path.stat().st_size == size:
-                        return path
-                except OSError:
-                    continue
-        return None
-
-    async def diagnose_downloads_mount(self) -> MountDiagnosis:
-        try:
-            items = await self._list_items()
-        except Exception:  # noqa: BLE001 - a diagnostic must never raise
-            return MountDiagnosis(supported=True, client_downloads_dir=_REMOTE_ROOT)
-        # Only SABnzbd-queued items (string ids) download into the mount
-        finished = [
-            i for i in items
-            if i.get("status") == "finished" and isinstance(i.get("id"), str) and i["id"].isdigit()
-        ]
-        sample = finished[:_DIAGNOSIS_SAMPLE]
-        resolvable = 0
-        for item in sample:
-            if await asyncio.to_thread(_dir_has_file, self._mount / str(item["id"])):
-                resolvable += 1
-        return MountDiagnosis(
-            supported=True,
-            completed_downloads=len(finished),
-            mount_has_files=await asyncio.to_thread(_dir_has_file_deep, self._mount),
-            resolvable_downloads=resolvable,
-            sampled_downloads=len(sample),
-            client_downloads_dir=_REMOTE_ROOT,
-        )
 
     async def downloads_mount_healthy(self) -> bool:
         mount = self._mount
@@ -446,6 +405,13 @@ class TidarrPlugin:
         if nzo_id.startswith(_NZO_PREFIX):
             return nzo_id[len(_NZO_PREFIX):]
         return (handle.plugin_token or "").partition("|")[0]
+
+    @staticmethod
+    def _task_id(handle: TaskHandle) -> str:
+        job_name = handle.job_name or ""
+        if job_name.startswith(_TASK_PREFIX):
+            return job_name[len(_TASK_PREFIX):]
+        return job_name
 
     async def _list_items(self) -> list[dict]:
         # Tidarr defaults to limit=1 when the param is missing, so ask for everything
@@ -497,6 +463,8 @@ class TidarrPlugin:
                 seen += 1
                 if seen > 10000:
                     return out
+                if entry.is_symlink():
+                    continue
                 if entry.is_dir():
                     stack.append(entry)
                 elif entry.is_file() and entry.suffix.lower() in _AUDIO_SUFFIXES:
@@ -515,27 +483,17 @@ def _artist_matches(wanted: str, artists: str) -> bool:
     return bool(a) and bool(b) and (a in b or b in a)
 
 
-def _dir_has_file(folder: Path) -> bool:
-    try:
-        return folder.is_dir() and any(p.is_file() or p.is_dir() for p in folder.iterdir())
-    except OSError:
-        return False
-
-
-def _dir_has_file_deep(folder: Path) -> bool:
-    try:
-        stack = [folder]
-        seen = 0
-        while stack:
-            for entry in stack.pop().iterdir():
-                seen += 1
-                if seen > 5000 or entry.is_file():
-                    return True
-                if entry.is_dir():
-                    stack.append(entry)
-    except OSError:
-        return False
-    return False
+def _multipart_nzb(album_id: str, nzb: str) -> tuple[bytes, str]:
+    """Build the multipart body used by Tidarr's SABnzbd-compatible endpoint."""
+    boundary = f"----DroppedNeedleTidarr{secrets.token_hex(16)}"
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="name"; filename="{album_id}.nzb"\r\n'
+        "Content-Type: application/x-nzb\r\n\r\n"
+        f"{nzb}\r\n"
+        f"--{boundary}--\r\n"
+    ).encode("utf-8")
+    return body, boundary
 
 
 __all__ = ["TidarrPlugin"]

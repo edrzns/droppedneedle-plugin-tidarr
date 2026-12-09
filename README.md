@@ -13,7 +13,7 @@ Use [Tidarr](https://github.com/cstaelen/tidarr) as an **indexer** and **downloa
 
 ## Requirements
 
-- **DroppedNeedle 2.15 or newer** (plugin API v1). Tested with 2.15.0.
+- **DroppedNeedle 3.0 or newer** (plugin API v2).
 - **Tidarr** with a Tidal account logged in. Tested with 1.2.8.
 - **A shared download folder.** Tidarr's `/shared/nzb_downloads` must be visible inside DroppedNeedle. For example:
 
@@ -64,12 +64,6 @@ DroppedNeedle needs read and write access to that folder, because it removes eac
 - **Dolby Atmos.** With Tidarr's default Atmos filter (exclude), tracks for which Tidal serves the Atmos stream are skipped. The download then fails with "Tidarr finished without any audio files". Setting the filter to *allow* in Tidarr avoids this.
 - **Tracks already in your library.** Tidarr's downloader skips tracks already present in its scan path (`skip_existing`), which can leave re-downloads incomplete.
 - **Different artist names on Tidal.** Some releases are credited to a different name on Tidal than on MusicBrainz, e.g. a duo's own name instead of its members. DroppedNeedle's import check then rejects them as a different album. That's DroppedNeedle behaviour, not something the plugin can change.
-
-### DroppedNeedle issues that affect this plugin
-
-- [#594](https://github.com/DroppedNeedle/DroppedNeedle/issues/594): **don't restart DroppedNeedle while plugin downloads are running.** It resumes downloads before loading plugins, so in-flight plugin downloads fail. Retrying them afterwards works, and the plugin reuses the files Tidarr already downloaded.
-- [#595](https://github.com/DroppedNeedle/DroppedNeedle/issues/595): plugin source keys are worked out inconsistently. `plugin.toml` sets both `source` and `target_source` to work around this. Don't remove them.
-- [#596](https://github.com/DroppedNeedle/DroppedNeedle/issues/596): with no Newznab indexers configured, the Indexers settings page shows "No indexers yet" even though the plugin indexer is active.
 
 ## License
 
